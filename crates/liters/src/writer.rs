@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use liters_wal::{calc_wal_size, ReadAt, WalError, WalReader, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
-use liters_storage::{CancelToken, ReplicaClient};
+use liters_storage::{CancelToken, HostWriteRequest, HostWriteResponse, ReplicaClient};
 use ltx::{Encoder, FileInfo, Header, Pos, Txid, HEADER_FLAG_NO_CHECKSUM};
 use rusqlite::Connection;
 
@@ -93,6 +93,64 @@ pub struct PushResult {
     /// Bytes of LTX actually uploaded by this push, summed over
     /// [`uploaded`](Self::uploaded) files. Zero when nothing was uploaded.
     pub bytes_uploaded: u64,
+}
+
+/// What the local half of a push did.
+struct Capture {
+    synced: bool,
+    checkpointed: bool,
+    snapshotted: bool,
+    snapshot_reason: Option<&'static str>,
+}
+
+/// One LTX file for the host to upload itself; see [`Writer::prepare_push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedUpload {
+    pub level: u8,
+    pub min_txid: Txid,
+    pub max_txid: Txid,
+    /// The local L0 file: the request body, sent verbatim. Durable and
+    /// immutable; liters deletes it only once the bucket holds it — after
+    /// `complete_upload`, or after a `push()` that uploaded it first (the
+    /// host's transfer is then redundant and its completion a no-op).
+    pub path: PathBuf,
+    /// Exact byte size of `path` (the request's `Content-Length`).
+    pub size: u64,
+    /// The request to send.
+    pub request: HostWriteRequest,
+}
+
+/// Result of [`Writer::prepare_push`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPush {
+    /// The next file the bucket is missing, or `None` when it is current.
+    pub upload: Option<PreparedUpload>,
+    /// Local replication position.
+    pub txid: Txid,
+    /// The bucket's max L0 TXID as this writer knows it.
+    pub remote_txid: Txid,
+    /// L0 files still to upload, including `upload`.
+    pub pending_files: u64,
+    /// As [`PushResult::synced`].
+    pub synced: bool,
+    /// As [`PushResult::checkpointed`].
+    pub checkpointed: bool,
+    /// As [`PushResult::snapshotted`]: the capture wrote a full snapshot.
+    pub snapshotted: bool,
+    /// As [`PushResult::snapshot_reason`].
+    pub snapshot_reason: Option<&'static str>,
+}
+
+/// Result of [`Writer::complete_upload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletedUpload {
+    /// Highest TXID this writer now knows the bucket holds from it.
+    pub remote_txid: Txid,
+    /// The file had already been placed (duplicate completion, or a
+    /// `push()` got there first); nothing changed.
+    pub already_complete: bool,
+    /// More local L0 files are waiting: call `prepare_push` again.
+    pub more_pending: bool,
 }
 
 pub(crate) struct SyncOutcome {
@@ -278,6 +336,34 @@ impl Writer {
     pub fn push_with(&mut self, cancel: &CancelToken) -> Result<PushResult> {
         self.client.set_cancel(cancel.clone());
         cancel.check()?;
+        let Capture { synced, checkpointed, snapshotted, snapshot_reason } = self.capture(cancel)?;
+
+        // First bucket mutation of the session: the lineage check must pass
+        // before upload() may run (a rebaseline here discards the L0s the
+        // conversion above created — see ensure_lineage_checked for why that
+        // is the correct outcome).
+        self.ensure_lineage_checked(cancel)?;
+        let (uploaded, bytes_uploaded, remote_txid) = self.upload(cancel)?;
+
+        // Uploaded L0s are prunable; always keep the newest (verify needs it).
+        self.meta.prune_l0(remote_txid)?;
+
+        Ok(PushResult {
+            txid: self.pos()?.txid,
+            synced,
+            uploaded,
+            remote_txid,
+            checkpointed,
+            snapshotted,
+            snapshot_reason,
+            bytes_uploaded,
+        })
+    }
+
+    /// The local half of a push, shared by [`Writer::push_with`] and
+    /// [`Writer::prepare_push_with`]: WAL→L0 conversion plus threshold
+    /// checkpointing. No network I/O.
+    fn capture(&mut self, cancel: &CancelToken) -> Result<Capture> {
         self.ensure_wal_exists()?;
 
         // Logical WAL size for checkpoint thresholds (issue #997).
@@ -308,27 +394,200 @@ impl Writer {
         if self.opts.auto_checkpoint {
             checkpointed = self.checkpoint_if_needed(orig_wal_size, new_wal_size)?;
         }
+        Ok(Capture { synced, checkpointed, snapshotted, snapshot_reason })
+    }
 
-        // First bucket mutation of the session: the lineage check must pass
-        // before upload() may run (a rebaseline here discards the L0s the
-        // conversion above created — see ensure_lineage_checked for why that
-        // is the correct outcome).
+    /// The first half of a **host-executed** push: everything
+    /// [`Writer::push`] does except moving bytes. Converts committed WAL
+    /// content into a local L0 file (snapshotting if `verify()` says so),
+    /// checkpoints, runs the session lineage check (one listing request), and
+    /// then — instead of uploading — describes the next file the bucket is
+    /// missing: its local path, size, and the exact request to send.
+    ///
+    /// This exists for iOS: a background `URLSession` can only upload *from a
+    /// file*, and completes in a callback that may arrive in a different
+    /// process. The local L0 file is already durable and immutable, so the
+    /// host can hand its path straight to `uploadTask(with:fromFile:)` — no
+    /// copy, no extra disk.
+    ///
+    /// Protocol per file: `prepare_push` → host sends the request with the
+    /// file as its body → [`Writer::complete_upload`] with the response (or
+    /// [`Writer::abandon_upload`] if the transfer was given up) → repeat while
+    /// [`PreparedPush::upload`] is `Some`. Files must go up one at a time in
+    /// TXID order: the server only accepts the L0 that extends its log.
+    ///
+    /// Crash safety: nothing is advanced until `complete_upload` sees the
+    /// server's acknowledgement, so a prepared upload that is never completed
+    /// is simply prepared again (the same file, the same request) by the next
+    /// call. A re-sent file the server already holds is acknowledged as an
+    /// idempotent byte-identical re-push. An upload that landed but whose
+    /// acknowledgement was lost (the app died first) is recognised by the
+    /// next lineage check — the bucket head is compared with the local file
+    /// by size, header and trailer (which carries the whole-file CRC-64) —
+    /// instead of being mistaken for a foreign writer, so it costs one ranged
+    /// read, never a rebaseline and a full snapshot.
+    ///
+    /// Calling [`Writer::push`] while a prepared upload is outstanding is
+    /// safe: it uploads the same file itself, and the late completion is then
+    /// a no-op.
+    pub fn prepare_push(&mut self) -> Result<PreparedPush> {
+        self.prepare_push_with(&CancelToken::new())
+    }
+
+    /// [`Writer::prepare_push`], cancellable at the same boundaries as
+    /// [`Writer::push_with`].
+    pub fn prepare_push_with(&mut self, cancel: &CancelToken) -> Result<PreparedPush> {
+        self.client.set_cancel(cancel.clone());
+        cancel.check()?;
+        let Capture { synced, checkpointed, snapshotted, snapshot_reason } = self.capture(cancel)?;
+
+        // A cursor lost mid-session (an abandoned or failed upload) is
+        // re-derived by the full lineage check rather than trusted: the
+        // transfer happened outside this process, so whether it landed is
+        // exactly what the check (with its lost-ack recognition) decides.
+        if self.remote_txid.is_none() {
+            self.lineage_checked = false;
+        }
         self.ensure_lineage_checked(cancel)?;
-        let (uploaded, bytes_uploaded, remote_txid) = self.upload(cancel)?;
-
-        // Uploaded L0s are prunable; always keep the newest (verify needs it).
+        let remote_txid = self
+            .remote_txid
+            .ok_or_else(|| Error::Other("remote position unknown after lineage check".into()))?;
+        let txid = self.pos()?.txid;
         self.meta.prune_l0(remote_txid)?;
 
-        Ok(PushResult {
-            txid: self.pos()?.txid,
-            synced,
-            uploaded,
+        let upload = if remote_txid < txid {
+            let next = Txid(remote_txid.0 + 1);
+            let path = self.meta.l0_path(next);
+            let size = match std::fs::metadata(&path) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    self.remote_txid = None;
+                    return Err(Error::LocalLtx { txid: next, msg: format!("stat {path:?}: {e}") });
+                }
+            };
+            let request = self.client.host_write_request(0, next, next).ok_or_else(|| {
+                Error::Other(format!(
+                    "{} storage cannot be uploaded by the host; use push()",
+                    self.client.client_type()
+                ))
+            })?;
+            Some(PreparedUpload { level: 0, min_txid: next, max_txid: next, path, size, request })
+        } else {
+            None
+        };
+
+        Ok(PreparedPush {
+            upload,
+            txid,
             remote_txid,
+            pending_files: txid.0.saturating_sub(remote_txid.0),
+            synced,
             checkpointed,
             snapshotted,
             snapshot_reason,
-            bytes_uploaded,
         })
+    }
+
+    /// The second half of a host-executed push: hands the server's response
+    /// to the upload [`Writer::prepare_push`] described. On acknowledgement
+    /// the verified position advances (persisted, so it survives the process)
+    /// and the uploaded L0 becomes prunable.
+    ///
+    /// Safe to call in a **different process** from the one that prepared the
+    /// upload — the normal case for a background `URLSession` that relaunches
+    /// the app to deliver its completion: the verified position is on disk,
+    /// and the server's listing-line body names the stored file and its size,
+    /// which must match the local file.
+    ///
+    /// Idempotent: completing a file at or below the verified position (a
+    /// duplicate callback, or a `push()` that uploaded it first) returns
+    /// `already_complete` without touching state, whatever the response says.
+    /// A completion for anything other than the next file is stale (the
+    /// writer was reset or rebaselined since the prepare) and is refused
+    /// without changing state — prepare again.
+    pub fn complete_upload(
+        &mut self,
+        level: u8,
+        min_txid: Txid,
+        max_txid: Txid,
+        response: HostWriteResponse,
+    ) -> Result<CompletedUpload> {
+        if level != 0 || min_txid != max_txid {
+            return Err(Error::Other(format!(
+                "complete_upload: L{level} {min_txid}-{max_txid} is not a prepared upload"
+            )));
+        }
+        if self.verified_pos_provisional {
+            // A legacy baseline seeded from local L0 evidence says nothing
+            // about what was placed; let prepare's lineage check settle it.
+            return Err(Error::Other(
+                "upload completion before the lineage check: call prepare_push again".into(),
+            ));
+        }
+        let local = self.meta.max_l0_txid()?.unwrap_or_default();
+        if max_txid <= self.verified_pos {
+            return Ok(CompletedUpload {
+                remote_txid: self.verified_pos,
+                already_complete: true,
+                more_pending: local > self.verified_pos,
+            });
+        }
+        if max_txid.0 != self.verified_pos.0 + 1 {
+            self.remote_txid = None;
+            return Err(Error::Other(format!(
+                "stale upload completion for {max_txid}: the next file to place is {}; \
+                 call prepare_push again",
+                Txid(self.verified_pos.0 + 1)
+            )));
+        }
+        let path = self.meta.l0_path(max_txid);
+        let local_size = match std::fs::metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) => {
+                self.remote_txid = None;
+                return Err(Error::Other(format!(
+                    "stale upload completion for {max_txid}: local file is gone ({e}); \
+                     call prepare_push again"
+                )));
+            }
+        };
+        let info = match self.client.finish_host_write(0, min_txid, max_txid, response) {
+            Ok(info) => info,
+            Err(e) => {
+                // Same reaction as a failed in-process upload: the cursor is
+                // re-derived on the next prepare/push.
+                self.remote_txid = None;
+                return Err(e.into());
+            }
+        };
+        if info.size != local_size {
+            self.remote_txid = None;
+            return Err(Error::Other(format!(
+                "server stored {max_txid} as {} bytes, local file is {local_size}",
+                info.size
+            )));
+        }
+        self.verified_pos = max_txid;
+        self.meta.write_verified_pos(max_txid)?;
+        // Only a session that has run its lineage check owns a cursor; a
+        // completion delivered to a fresh process leaves it for the next
+        // prepare's check, which the advanced verified position now passes.
+        self.remote_txid = if self.lineage_checked { Some(max_txid) } else { None };
+        self.meta.prune_l0(max_txid)?;
+        self.invalidate_pos();
+        Ok(CompletedUpload {
+            remote_txid: max_txid,
+            already_complete: false,
+            more_pending: local > max_txid,
+        })
+    }
+
+    /// Gives up on a prepared upload (the host cancelled or failed the
+    /// transfer). Forgets the cursor so the next prepare/push re-derives it
+    /// from the bucket — the transfer may or may not have landed. Nothing
+    /// local is deleted: the L0 file is the replication log.
+    pub fn abandon_upload(&mut self) {
+        self.remote_txid = None;
     }
 
     /// Recovery for [`Error::LocalLtx`]: wipes local L0 state, the cached
@@ -715,13 +974,28 @@ impl Writer {
         let remote = liters_storage::max_ltx_file_info(self.client.as_ref(), 0)?;
         let remote_max = remote.as_ref().map(|f| f.max_txid).unwrap_or_default();
 
-        let foreign = if self.verified_pos_provisional {
+        let mut foreign = if self.verified_pos_provisional {
             // Legacy baseline from local L0 evidence: only a bucket AHEAD of
             // it is provably foreign (litestream's own open-time rule).
             remote_max > self.verified_pos
         } else {
             remote_max != self.verified_pos
         };
+
+        // Lost acknowledgement: the bucket is AHEAD of the verified position
+        // by files this lineage itself uploaded, whose 200 never reached the
+        // writer (the process died, or a host-executed upload completed
+        // without `complete_upload` running). Recognise them by content
+        // instead of paying a rebaseline and a full-database snapshot.
+        if foreign
+            && !self.verified_pos_provisional
+            && remote_max > self.verified_pos
+            && self.acked_uploads_match(remote_max)?
+        {
+            self.verified_pos = remote_max;
+            self.meta.write_verified_pos(remote_max)?;
+            foreign = false;
+        }
 
         if foreign {
             if let Some(remote) = &remote {
@@ -756,6 +1030,59 @@ impl Writer {
         self.remote_txid = Some(remote_max);
         self.lineage_checked = true;
         Ok(())
+    }
+
+    /// Whether every bucket L0 file in `(verified_pos, remote_max]` is a file
+    /// this lineage holds locally, byte-for-byte: same single-TXID key, same
+    /// size, same 100-byte header (which carries the capture's millisecond
+    /// timestamp and WAL offset/salts) and same 16-byte trailer (which
+    /// carries the CRC-64 of the whole file). Two ranged reads per file. A
+    /// gap wider than [`MAX_ACKED_RECOVERY`] files is never a lost ack —
+    /// verified-pos advances per file — so it is not examined.
+    fn acked_uploads_match(&self, remote_max: Txid) -> Result<bool> {
+        const MAX_ACKED_RECOVERY: u64 = 64;
+        let first = Txid(self.verified_pos.0 + 1);
+        if remote_max.0 - self.verified_pos.0 > MAX_ACKED_RECOVERY {
+            return Ok(false);
+        }
+        if self.meta.max_l0_txid()?.is_none_or(|local| local < remote_max) {
+            return Ok(false);
+        }
+        let listed = self.client.ltx_files(0, first, false)?;
+        let mut expect = first;
+        for f in listed.iter().filter(|f| f.max_txid <= remote_max) {
+            if f.min_txid != expect || f.max_txid != expect {
+                return Ok(false);
+            }
+            let path = self.meta.l0_path(expect);
+            let local = match File::open(&path) {
+                Ok(l) => l,
+                Err(_) => return Ok(false),
+            };
+            let size = local.metadata()?.len();
+            if f.size != size || size < (ltx::HEADER_SIZE + ltx::TRAILER_SIZE) as u64 {
+                return Ok(false);
+            }
+            for (offset, len) in [
+                (0u64, ltx::HEADER_SIZE as u64),
+                (size - ltx::TRAILER_SIZE as u64, ltx::TRAILER_SIZE as u64),
+            ] {
+                let mut mine = vec![0u8; len as usize];
+                read_full_at(&local, &mut mine, offset)?;
+                let mut theirs = Vec::with_capacity(len as usize);
+                let mut rd = match self.client.open_ltx_file(0, expect, expect, offset, len) {
+                    Ok(rd) => rd,
+                    Err(liters_storage::StorageError::NotFound { .. }) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                };
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut rd, len + 1), &mut theirs)?;
+                if theirs != mine {
+                    return Ok(false);
+                }
+            }
+            expect = Txid(expect.0 + 1);
+        }
+        Ok(expect == Txid(remote_max.0 + 1))
     }
 
     /// Device-restore rebaseline: wipe local L0 state and adopt the newest

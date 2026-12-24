@@ -29,14 +29,16 @@ pub use manager::{
 };
 pub use replica::{read_txid_file, FollowOptions, IntegrityCheck, Replica, ReplicaOptions, SyncResult};
 pub use retry::Backoff;
-pub use writer::{CheckpointMode, PushResult, Writer, WriterOptions};
+pub use writer::{
+    CheckpointMode, CompletedUpload, PreparedPush, PreparedUpload, PushResult, Writer, WriterOptions,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 // Re-export the building blocks so app code needs only this crate.
 pub use liters_storage::{
-    CancelToken, DirReplicaClient, LtxStream, ReplicaClient, StorageError, StreamEvent,
-    SNAPSHOT_LEVEL,
+    CancelToken, DirReplicaClient, HostWriteRequest, HostWriteResponse, LtxStream, ReplicaClient,
+    StorageError, StreamEvent, SNAPSHOT_LEVEL,
 };
 #[cfg(feature = "http")]
 pub use liters_storage::{

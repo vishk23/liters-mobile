@@ -195,16 +195,8 @@ impl HttpReplicaClient {
             long_lived,
             cancel: self.cancel_handle(),
         })?;
-        match header(&resp.headers, PROTOCOL_HEADER) {
-            Some(PROTOCOL_VERSION) => Ok(resp),
-            Some(v) => Err(StorageError::Other(format!(
-                "server speaks liters protocol {v:?}, this client speaks {PROTOCOL_VERSION}"
-            ))),
-            None => Err(StorageError::Other(format!(
-                "{url} is not a liters server (status {}, no {PROTOCOL_HEADER} header)",
-                resp.status
-            ))),
-        }
+        Self::check_protocol(url, resp.status, &resp.headers)?;
+        Ok(resp)
     }
 
     /// Short error-body excerpt for diagnostics (e.g. the server's
@@ -218,6 +210,40 @@ impl HttpReplicaClient {
         } else {
             format!(": {trimmed}")
         }
+    }
+
+    /// Validates the liters protocol header on a response (every response must
+    /// carry it, so proxies and foreign servers fail loudly rather than being
+    /// misparsed).
+    fn check_protocol(url: &str, status: u16, headers: &[(String, String)]) -> Result<()> {
+        match header(headers, PROTOCOL_HEADER) {
+            Some(PROTOCOL_VERSION) => Ok(()),
+            Some(v) => Err(StorageError::Other(format!(
+                "server speaks liters protocol {v:?}, this client speaks {PROTOCOL_VERSION}"
+            ))),
+            None => Err(StorageError::Other(format!(
+                "{url} is not a liters server (status {status}, no {PROTOCOL_HEADER} header)"
+            ))),
+        }
+    }
+
+    /// [`Self::status_error`] for a response whose body the host already
+    /// holds in memory.
+    fn status_error_bytes(ctx: &str, write_op: bool, status: u16, body: &[u8]) -> StorageError {
+        let excerpt = String::from_utf8_lossy(&body[..body.len().min(512)]);
+        let trimmed = excerpt.trim();
+        let detail = if trimmed.is_empty() { String::new() } else { format!(": {trimmed}") };
+        let msg = format!("{ctx}: http status {status}{detail}");
+        match status {
+            401 => StorageError::Unauthorized(msg),
+            403 if write_op => StorageError::ReadOnly(msg),
+            409 => StorageError::Conflict(msg),
+            _ => StorageError::Other(msg),
+        }
+    }
+
+    fn ltx_url(&self, level: u8, min_txid: Txid, max_txid: Txid) -> String {
+        format!("{}/ltx/{}/{}", self.base_url, level, format_filename(min_txid, max_txid))
     }
 
     /// Maps a non-success response to the error taxonomy
@@ -378,6 +404,60 @@ impl ReplicaClient for HttpReplicaClient {
             }
             _ => Err(self.status_error(&ctx, true, resp)),
         }
+    }
+
+    /// The PUT [`ReplicaClient::write_ltx_file`] would send, for the host to
+    /// execute itself (an iOS background `URLSession` upload from the local
+    /// L0 file). Same target, same semantic headers (authorization, fencing).
+    fn host_write_request(
+        &self,
+        level: u8,
+        min_txid: Txid,
+        max_txid: Txid,
+    ) -> Option<crate::HostWriteRequest> {
+        let mut headers = self.extra_headers(true);
+        headers.push(("content-type".into(), "application/octet-stream".into()));
+        Some(crate::HostWriteRequest {
+            method: "PUT".into(),
+            url: self.ltx_url(level, min_txid, max_txid),
+            headers,
+        })
+    }
+
+    /// Validates a host-executed PUT exactly as `write_ltx_file` validates its
+    /// own: protocol header, status mapping, and the listing-line body — which
+    /// must name the very file that was requested.
+    fn finish_host_write(
+        &self,
+        level: u8,
+        min_txid: Txid,
+        max_txid: Txid,
+        response: crate::HostWriteResponse,
+    ) -> Result<FileInfo> {
+        let url = self.ltx_url(level, min_txid, max_txid);
+        let ctx = format!("push L{level} {min_txid}-{max_txid}");
+        // Header names arrive in whatever case the platform reports
+        // (URLSession title-cases them); the wire helpers expect lowercase.
+        let headers: Vec<(String, String)> = response
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        Self::check_protocol(&url, response.status, &headers)?;
+        if response.status != 200 {
+            return Err(Self::status_error_bytes(&ctx, true, response.status, &response.body));
+        }
+        let body = String::from_utf8_lossy(&response.body[..response.body.len().min(4096)]);
+        let info = parse_listing_line(body.lines().next().unwrap_or(""), level).ok_or_else(|| {
+            StorageError::Other(format!("push L{level}: bad put response {body:?}"))
+        })?;
+        if info.min_txid != min_txid || info.max_txid != max_txid {
+            return Err(StorageError::Other(format!(
+                "{ctx}: server acknowledged a different file ({}-{})",
+                info.min_txid, info.max_txid
+            )));
+        }
+        Ok(info)
     }
 
     fn delete_ltx_files(&self, infos: &[FileInfo]) -> Result<()> {
