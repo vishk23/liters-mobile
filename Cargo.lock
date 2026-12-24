@@ -1017,6 +1017,7 @@ name = "liters-ffi"
 version = "0.1.0"
 dependencies = [
  "liters",
+ "liters-storage",
  "rusqlite",
  "tempfile",
  "thiserror",

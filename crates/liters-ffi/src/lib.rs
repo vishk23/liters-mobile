@@ -238,6 +238,60 @@ fn push_summary(r: liters::PushResult) -> PushSummary {
     }
 }
 
+/// One LTX file for the app to upload itself, e.g. with an iOS background
+/// `URLSession` `uploadTask(with:fromFile:)`. See `LitersWriter.prepare_push`.
+#[derive(Debug, uniffi::Record)]
+pub struct PreparedUpload {
+    /// Request method (always `PUT`).
+    pub method: String,
+    /// Absolute request URL.
+    pub url: String,
+    /// Semantic headers to set on the request (authorization, content type,
+    /// and the fencing headers when configured). Let the platform add
+    /// `Content-Length`, `Host` and connection headers.
+    pub headers: Vec<HttpHeader>,
+    /// The request body: a durable, immutable local L0 file. Upload it as-is;
+    /// do not copy, move or delete it — liters prunes it once the bucket holds
+    /// it (after `complete_push`, or after a `push()` that uploaded it first).
+    pub file_path: String,
+    /// Exact size of `file_path` in bytes.
+    pub size: u64,
+    /// Pass these three back to `complete_push` unchanged.
+    pub level: u8,
+    pub min_txid: u64,
+    pub max_txid: u64,
+}
+
+/// Result of `LitersWriter.prepare_push`.
+#[derive(Debug, uniffi::Record)]
+pub struct PreparedPush {
+    /// The next file the bucket is missing; `None` when it is current.
+    pub upload: Option<PreparedUpload>,
+    /// Local replication position (TXID).
+    pub txid: u64,
+    /// Bucket-side max TXID as this writer knows it.
+    pub remote_txid: u64,
+    /// Files still to upload, including `upload`.
+    pub pending_files: u64,
+    /// As `PushSummary`.
+    pub synced: bool,
+    pub checkpointed: bool,
+    pub snapshotted: bool,
+    pub snapshot_reason: Option<String>,
+}
+
+/// Result of `LitersWriter.complete_push`.
+#[derive(Debug, uniffi::Record)]
+pub struct CompletedPush {
+    /// Highest TXID the bucket is now known to hold from this writer.
+    pub remote_txid: u64,
+    /// The file had already been placed (duplicate callback, or a `push()`
+    /// uploaded it first); nothing changed.
+    pub already_complete: bool,
+    /// More files are waiting: call `prepare_push` and upload the next one.
+    pub more_pending: bool,
+}
+
 #[derive(Debug, uniffi::Record)]
 pub struct SyncSummary {
     /// Whether a full restore ran (vs. incremental application).
@@ -376,6 +430,102 @@ impl LitersWriter {
     /// on failure, the next push picks up exactly where this one stopped.
     pub fn push(&self) -> Result<PushSummary, LitersError> {
         self.with_writer(|w, t| w.push_with(t)).map(push_summary)
+    }
+
+    /// First half of an **app-executed** push, for uploads that must survive
+    /// the app being suspended or killed (iOS background `URLSession`).
+    ///
+    /// Does everything `push()` does except the transfer: captures committed
+    /// changes into a local LTX file (a full snapshot when required),
+    /// checkpoints, and checks the bucket's lineage (one small listing
+    /// request through the writer's own transport). Then, instead of
+    /// uploading, returns the next file the bucket is missing and the exact
+    /// request to send it with.
+    ///
+    /// The app sends `upload.method` to `upload.url` with `upload.headers`
+    /// and the file at `upload.file_path` as the body, then passes the
+    /// response to `complete_push` — from whichever process receives it — or
+    /// calls `abandon_push` if it gives up. Repeat while `upload` is
+    /// non-nil; one file at a time, in order.
+    ///
+    /// Crash-safe by construction: nothing advances until `complete_push`
+    /// accepts the server's acknowledgement. A prepared upload that is never
+    /// completed is prepared again (same file, same request) by the next call;
+    /// one that landed but whose completion was lost is recognised by content
+    /// on the next lineage check instead of forcing a re-snapshot. Requires a
+    /// `Storage.http` destination.
+    pub fn prepare_push(&self) -> Result<PreparedPush, LitersError> {
+        let p = self.with_writer(|w, t| w.prepare_push_with(t))?;
+        Ok(PreparedPush {
+            upload: p.upload.map(|u| PreparedUpload {
+                method: u.request.method,
+                url: u.request.url,
+                headers: u
+                    .request
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| HttpHeader { name, value })
+                    .collect(),
+                file_path: u.path.to_string_lossy().into_owned(),
+                size: u.size,
+                level: u.level,
+                min_txid: u.min_txid.0,
+                max_txid: u.max_txid.0,
+            }),
+            txid: p.txid.0,
+            remote_txid: p.remote_txid.0,
+            pending_files: p.pending_files,
+            synced: p.synced,
+            checkpointed: p.checkpointed,
+            snapshotted: p.snapshotted,
+            snapshot_reason: p.snapshot_reason.map(str::to_owned),
+        })
+    }
+
+    /// Second half of an app-executed push: the HTTP status, response headers
+    /// and body the app received for a `prepare_push` upload. Validated
+    /// exactly as `push()` validates its own uploads (protocol header, status
+    /// mapping — 401 `Unauthorized`, 409 `Conflict`, … — and the
+    /// acknowledgement naming the same file and size).
+    ///
+    /// Safe to call in a different process from the one that prepared the
+    /// upload, and idempotent: completing a file that is already placed
+    /// returns `already_complete`. A completion that no longer matches the
+    /// writer's state (it was reset since) is refused without changing
+    /// anything — call `prepare_push` again. On any error the next
+    /// `prepare_push` re-derives the bucket position.
+    pub fn complete_push(
+        &self,
+        level: u8,
+        min_txid: u64,
+        max_txid: u64,
+        status: u16,
+        headers: Vec<HttpHeader>,
+        body: Vec<u8>,
+    ) -> Result<CompletedPush, LitersError> {
+        let response = liters::HostWriteResponse {
+            status,
+            headers: headers.into_iter().map(|h| (h.name, h.value)).collect(),
+            body,
+        };
+        let c = self.with_writer(|w, _| {
+            w.complete_upload(level, liters::Txid(min_txid), liters::Txid(max_txid), response)
+        })?;
+        Ok(CompletedPush {
+            remote_txid: c.remote_txid.0,
+            already_complete: c.already_complete,
+            more_pending: c.more_pending,
+        })
+    }
+
+    /// Gives up on a prepared upload (the transfer failed, was cancelled, or
+    /// its outcome is unknown). The next `prepare_push`/`push` re-derives the
+    /// bucket position, so it is always safe to call. Local files are kept.
+    pub fn abandon_push(&self) -> Result<(), LitersError> {
+        self.with_writer(|w, _| {
+            w.abandon_upload();
+            Ok(())
+        })
     }
 
     /// Runs due compaction, snapshotting, and retention with litestream's

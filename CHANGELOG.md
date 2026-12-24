@@ -8,6 +8,30 @@ The format is loosely [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project is pre-1.0 and does not yet follow semantic versioning — the API
 may break between any two commits.
 
+## Unreleased
+
+### Added
+
+- **Host-executed uploads** (`Writer::prepare_push` / `complete_upload` /
+  `abandon_upload`; FFI `LitersWriter.preparePush()` / `completePush(...)` /
+  `abandonPush()`). A push can now be split at the network boundary: liters
+  captures and describes the next L0 file and the request to send it with, the
+  app uploads the file itself (an iOS background `URLSession`
+  `uploadTask(with:fromFile:)`, which survives suspension), and hands the
+  response back, from any process. Backed by two new defaulted
+  `ReplicaClient` methods, `host_write_request` and `finish_host_write`, which
+  the HTTP client implements. See `docs/ios-background-upload.md`. Not yet
+  offered upstream.
+
+### Fixed
+
+- **A lost upload acknowledgement cost a full snapshot.** If a PUT landed but
+  its response never reached the writer (the app was killed), the next lineage
+  check saw the bucket one file ahead of the verified position, treated it as a
+  foreign writer, and rebaselined, forcing a full-database snapshot. The check
+  now compares those bucket files with the local ones (size, header and
+  CRC-carrying trailer, via two ranged reads) and adopts them when they match.
+
 ## [0.1.0] — unreleased
 
 First tagged release. Baseline is upstream

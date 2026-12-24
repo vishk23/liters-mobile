@@ -150,6 +150,66 @@ pub trait ReplicaClient: Send + Sync {
     /// check between operations). Passing a fresh token replaces the old
     /// one. Default: no-op.
     fn set_cancel(&self, _token: CancelToken) {}
+
+    /// Describes the request that would write this LTX file, so the **host**
+    /// can perform the transfer itself instead of streaming it through
+    /// [`ReplicaClient::write_ltx_file`] — the shape an iOS background
+    /// `URLSession` needs (`uploadTask(with:fromFile:)` survives the app being
+    /// suspended or killed; a synchronous in-process stream does not).
+    ///
+    /// The host sends the request with the local LTX file as the body
+    /// (`Content-Length` framing is fine) and hands the response back through
+    /// [`ReplicaClient::finish_host_write`], which applies exactly the
+    /// validation `write_ltx_file` would have. `None` (the default) means the
+    /// backend cannot be driven that way — only the HTTP client can.
+    fn host_write_request(&self, level: u8, min_txid: Txid, max_txid: Txid) -> Option<HostWriteRequest> {
+        let _ = (level, min_txid, max_txid);
+        None
+    }
+
+    /// Interprets the response to a request from
+    /// [`ReplicaClient::host_write_request`] that the host executed itself:
+    /// the same protocol-header check, status-to-error mapping and listing-line
+    /// parse as [`ReplicaClient::write_ltx_file`]. On success the returned
+    /// [`FileInfo`] is the server's authoritative record of the stored file.
+    fn finish_host_write(
+        &self,
+        level: u8,
+        min_txid: Txid,
+        max_txid: Txid,
+        response: HostWriteResponse,
+    ) -> Result<FileInfo> {
+        let _ = (level, min_txid, max_txid, response);
+        Err(StorageError::Other(format!(
+            "{} storage does not support host-executed uploads",
+            self.client_type()
+        )))
+    }
+}
+
+/// A write request for the host to execute itself (see
+/// [`ReplicaClient::host_write_request`]). The body is the LTX file, sent
+/// verbatim; `headers` are the semantic ones (authorization, fencing) — the
+/// host adds its own framing (`Content-Length` or chunked), `Host`, and
+/// connection headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWriteRequest {
+    pub method: String,
+    /// Absolute URL (may be `https://` when the client runs on a host
+    /// transport).
+    pub url: String,
+    /// Lowercase name/value pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+/// The response to a [`HostWriteRequest`], as the host received it. Header
+/// names are matched case-insensitively; only a bounded prefix of `body` is
+/// examined (a successful write's body is one listing line).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostWriteResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 /// A live change stream of complete level-0 LTX files, as produced by

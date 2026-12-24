@@ -62,3 +62,6 @@ thiserror = { workspace = true }
 # and the platform libsqlite3 when the default is off.
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+# The writable HTTP server the host-upload test pushes into (the FFI's own
+# `liters` dependency re-exports only the client half).
+liters-storage = { workspace = true, features = ["http"] }
